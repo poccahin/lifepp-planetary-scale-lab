@@ -1,0 +1,25 @@
+{
+  "claim_label": "[A]",
+  "region": "us-west",
+  "provider": "aws",
+  "provider_region": "us-west-2",
+  "city": "Oregon",
+  "node_count": 3,
+  "node_vcpu": 4,
+  "node_memory_gib": 16,
+  "candidate_replicas": 3,
+  "application_cpu_millicores": 500,
+  "application_memory_mib": 512,
+  "database_capacity_gib": 100,
+  "database_nodes": 2,
+  "monthly_egress_gib": 250,
+  "monthly_hours": 730,
+  "planned_rate_usd": {
+    "node_hour": 0.22,
+    "database_node_hour": 0.21,
+    "database_storage_gib_month": 0.15,
+    "egress_gib": 0.12,
+    "platform_month": 140,
+    "backup_observability_month": 85
+  }
+}

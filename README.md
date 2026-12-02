@@ -38,3 +38,7 @@ TRANSACTION_SUBMISSION=false
 ASSET_EXECUTION_ENABLED=false
 ASSET_RECOVERY_EXECUTOR=DISARMED
 ```
+
+## 实测实验层
+
+本仓库另外提供单机多进程压测、持久异步任务与故障恢复实验、版本化路由和区域基础设施候选。使用 Node.js 22.13 或更高版本。运行 `npm run verify` 验证测试与 S0–S5 确定性报告。R0–R6 验收使用单独的证据，见 [实测、取舍与验收](docs/runtime-validation.md) 和 [区域基础设施候选](docs/infrastructure.md)。

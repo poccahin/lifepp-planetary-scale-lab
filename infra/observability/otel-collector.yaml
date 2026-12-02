@@ -1,0 +1,46 @@
+# [A] Candidate Collector configuration for a regional pod, with NetworkPolicy.
+# Set LIFEPP_TELEMETRY_BACKEND to a staging OTLP TLS endpoint before activation.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 320
+    spike_limit_mib: 64
+  batch:
+    send_batch_size: 512
+    timeout: 1s
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    resource_to_telemetry_conversion:
+      enabled: false
+  otlp/staging:
+    endpoint: ${env:LIFEPP_TELEMETRY_BACKEND}
+    tls:
+      insecure: false
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30s
+    sending_queue:
+      enabled: true
+      queue_size: 128
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/staging]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/staging]

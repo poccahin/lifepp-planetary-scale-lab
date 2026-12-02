@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Life++ Local Experimental Runtime Acceptance",
+  "type": "object",
+  "required": [
+    "artifact_type", "artifact_version", "claim_label", "evidence_class", "source_commit",
+    "build_root", "bundle_root", "scope", "gates", "tiers", "supplementary_benchmark_roots",
+    "fault_artifact_root", "run_artifact_roots", "independent_executor_attested",
+    "production_acceptance_proved", "authority", "acceptance_root"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "artifact_type": { "const": "LifeppRuntimeAcceptance" },
+    "artifact_version": { "const": "1.0.0" },
+    "claim_label": { "const": "[EXP]" },
+    "evidence_class": { "const": "MEASURED_SINGLE_HOST_EXPERIMENT" },
+    "source_commit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+    "build_root": { "$ref": "#/$defs/root" },
+    "bundle_root": { "$ref": "#/$defs/root" },
+    "scope": { "const": "LOCAL_EXPERIMENTAL_EVIDENCE_CONTENT_VERIFICATION" },
+    "gates": {
+      "type": "array", "minItems": 7, "maxItems": 7,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "claim_label", "status", "evidence"],
+        "properties": {
+          "id": { "enum": ["R0", "R1", "R2", "R3", "R4", "R5", "R6"] },
+          "claim_label": { "const": "[EXP]" },
+          "status": { "enum": ["PASS", "PASS_SINGLE_HOST", "PENDING", "FAIL"] },
+          "evidence": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "tiers": {
+      "type": "array", "minItems": 5, "maxItems": 5,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["logical_subject_target", "claim_label", "status"],
+        "properties": {
+          "logical_subject_target": { "enum": [100, 1000, 10000, 100000, 200000] },
+          "claim_label": { "const": "[EXP]" },
+          "status": { "enum": ["PASS_SINGLE_HOST", "PENDING", "FAIL"] },
+          "artifact_root": { "$ref": "#/$defs/root" },
+          "indexed_synthetic_subjects": { "type": "integer", "minimum": 0 },
+          "distinct_synthetic_subjects_exercised": { "type": "integer", "minimum": 0 },
+          "completed_tasks": { "type": "integer", "minimum": 0 },
+          "measured_execution_seconds": { "type": "number", "exclusiveMinimum": 0 },
+          "aggregate_completed_tasks_per_second": { "type": "number", "minimum": 0 },
+          "whole_second_coverage": { "$ref": "#/$defs/wholeSecondCoverage" }
+        },
+        "if": { "properties": { "status": { "enum": ["PASS_SINGLE_HOST", "FAIL"] } } },
+        "then": {
+          "required": [
+            "artifact_root", "indexed_synthetic_subjects", "distinct_synthetic_subjects_exercised",
+            "completed_tasks", "measured_execution_seconds", "aggregate_completed_tasks_per_second", "whole_second_coverage"
+          ]
+        }
+      }
+    },
+    "supplementary_benchmark_roots": { "type": "array" },
+    "fault_artifact_root": { "anyOf": [{ "$ref": "#/$defs/root" }, { "type": "null" }] },
+    "run_artifact_roots": { "type": "array", "items": { "$ref": "#/$defs/root" }, "uniqueItems": true },
+    "independent_executor_attested": { "const": false },
+    "production_acceptance_proved": { "const": false },
+    "authority": {
+      "type": "object", "additionalProperties": false,
+      "required": [
+        "claim_label", "planetary_live_scale_proved", "protocol_finality_proved", "transaction_submission",
+        "funding_enabled", "asset_execution_enabled", "asset_recovery_executor"
+      ],
+      "properties": {
+        "claim_label": { "const": "[A]" },
+        "planetary_live_scale_proved": { "const": false },
+        "protocol_finality_proved": { "const": false },
+        "transaction_submission": { "const": false },
+        "funding_enabled": { "const": false },
+        "asset_execution_enabled": { "const": false },
+        "asset_recovery_executor": { "const": "DISARMED" }
+      }
+    },
+    "acceptance_root": { "$ref": "#/$defs/root" }
+  },
+  "$defs": {
+    "root": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "wholeSecondCoverage": {
+      "type": "object", "additionalProperties": false,
+      "required": [
+        "claim_label", "status", "whole_second_windows", "consecutive_full_seconds_with_completions",
+        "minimum_completions_in_a_full_second"
+      ],
+      "properties": {
+        "claim_label": { "const": "[EXP]" },
+        "status": {
+          "enum": ["SHORTER_THAN_ONE_SECOND", "FULL_SECOND_WINDOWS_WITH_IDLE_INTERVALS", "COMPLETIONS_IN_ALL_FULL_SECONDS"]
+        },
+        "whole_second_windows": { "type": "integer", "minimum": 0 },
+        "consecutive_full_seconds_with_completions": { "type": "integer", "minimum": 0 },
+        "minimum_completions_in_a_full_second": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    }
+  }
+}
