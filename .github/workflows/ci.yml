@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  EXPECTED_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+
 jobs:
   reproduce:
     strategy:
@@ -16,15 +19,27 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: github-ubuntu-x64
-          - runner: macos-14
+            os: Linux
+            arch: x64
+          - runner: macos-15
             platform: github-macos-arm64
+            os: macOS
+            arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.EXPECTED_SOURCE_COMMIT }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - run: npm run verify
+      - name: Record current commit and actual build variant
+        run: node scripts/ci-build-provenance.mjs record reports
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+          EXPECTED_RUNNER_OS: ${{ matrix.os }}
+          EXPECTED_RUNNER_ARCH: ${{ matrix.arch }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: scale-evidence-${{ matrix.platform }}
@@ -37,6 +52,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.EXPECTED_SOURCE_COMMIT }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -48,6 +65,11 @@ jobs:
         with:
           name: scale-evidence-github-macos-arm64
           path: artifacts/macos
-      - name: Require every report artifact to be byte-identical
-        run: diff -ru artifacts/ubuntu artifacts/macos
-      - run: node scripts/compare-build-platforms.mjs artifacts/ubuntu/planetary-scale-evidence-certificate.json artifacts/macos/planetary-scale-evidence-certificate.json
+      - name: Require current-commit Ubuntu and macOS evidence to be byte-identical
+        run: node scripts/ci-build-provenance.mjs compare artifacts/ubuntu artifacts/macos > current-build-comparison.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: current-commit-build-comparison
+          path: current-build-comparison.json
+          if-no-files-found: error
+          retention-days: 30
