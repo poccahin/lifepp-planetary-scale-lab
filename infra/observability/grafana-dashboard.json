@@ -1,0 +1,38 @@
+{
+  "uid": "lifepp-staging-runtime",
+  "title": "Life++ staging runtime",
+  "description": "[A] Candidate dashboard for synthetic staging workloads. Import and select the staging Prometheus data source.",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": {"from": "now-1h", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "title": "Completed tasks per second",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "targets": [{"refId": "A", "expr": "sum by (region) (rate(lifepp_tasks_completed_total[5m]))"}]
+    },
+    {
+      "id": 2,
+      "title": "P99 task latency (seconds)",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "targets": [{"refId": "A", "expr": "histogram_quantile(0.99, sum by (le, region) (rate(lifepp_task_duration_seconds_bucket[5m])))"}]
+    },
+    {
+      "id": 3,
+      "title": "Queue utilization",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "targets": [{"refId": "A", "expr": "lifepp_queue_depth / clamp_min(lifepp_queue_capacity, 1)"}]
+    },
+    {
+      "id": 4,
+      "title": "Revocation service availability",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "targets": [{"refId": "A", "expr": "min by (region) (lifepp_revocation_available)"}]
+    }
+  ]
+}

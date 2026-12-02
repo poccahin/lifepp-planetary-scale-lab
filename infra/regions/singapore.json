@@ -1,0 +1,25 @@
+{
+  "claim_label": "[A]",
+  "region": "singapore",
+  "provider": "aws",
+  "provider_region": "ap-southeast-1",
+  "city": "Singapore",
+  "node_count": 3,
+  "node_vcpu": 4,
+  "node_memory_gib": 16,
+  "candidate_replicas": 3,
+  "application_cpu_millicores": 500,
+  "application_memory_mib": 512,
+  "database_capacity_gib": 100,
+  "database_nodes": 2,
+  "monthly_egress_gib": 250,
+  "monthly_hours": 730,
+  "planned_rate_usd": {
+    "node_hour": 0.29,
+    "database_node_hour": 0.28,
+    "database_storage_gib_month": 0.19,
+    "egress_gib": 0.16,
+    "platform_month": 165,
+    "backup_observability_month": 105
+  }
+}

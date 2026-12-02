@@ -1,0 +1,36 @@
+# [A] Candidate thresholds for staging validation.
+groups:
+  - name: lifepp.runtime
+    rules:
+      - alert: LifePPQueueSaturation
+        expr: lifepp_queue_depth / clamp_min(lifepp_queue_capacity, 1) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+          claim_label: '[A]'
+        annotations:
+          summary: Life++ staging queue exceeds 80% of capacity
+      - alert: LifePPHighRiskRevocationCheckUnavailable
+        expr: lifepp_revocation_available == 0
+        for: 1m
+        labels:
+          severity: critical
+          claim_label: '[A]'
+        annotations:
+          summary: Revocation service unavailable, deny high-risk operations
+      - alert: LifePPTaskP99Over250ms
+        expr: histogram_quantile(0.99, sum by (le, region) (rate(lifepp_task_duration_seconds_bucket[5m]))) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+          claim_label: '[A]'
+        annotations:
+          summary: Life++ staging P99 task time exceeds 250 ms
+      - alert: LifePPTelemetryMissing
+        expr: absent(lifepp_revocation_available)
+        for: 2m
+        labels:
+          severity: critical
+          claim_label: '[A]'
+        annotations:
+          summary: Life++ staging revocation telemetry is absent
