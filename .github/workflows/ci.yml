@@ -16,7 +16,7 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: github-ubuntu-x64
-          - runner: macos-14
+          - runner: macos-15
             platform: github-macos-arm64
     runs-on: ${{ matrix.runner }}
     steps:
