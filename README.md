@@ -17,6 +17,12 @@
 
 `[SIM]` Fault campaigns cover partition, Byzantine mutation, clock drift, duplicate delivery, reorder, stale policy, control-nullifier Sybil duplication, storage exhaustion, regional outage, and full replay.
 
+## Local resource inbox
+
+`[EXP]` The [resource inbox experiment](docs/resource-inbox.md) measures local
+contention across four processes, a writer handoff and recovery from a lost
+acknowledgment. Its observations stay separate from S0–S5.
+
 ## Gates
 
 - `[D] S0` deterministic topology and canonical roots.

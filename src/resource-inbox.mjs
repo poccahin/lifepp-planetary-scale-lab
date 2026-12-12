@@ -1,0 +1,140 @@
+// [EXP] Single-host inbox. A delivery only records opaque digests. It cannot
+// authorize work, release a reservation, or trigger an external effect.
+import { closeSync, lstatSync, openSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { domainHash } from "./canonical.mjs";
+
+const DOMAIN = "lifepp:scale-lab:resource-inbox:v1";
+const SHARDS = 64;
+const MAX_ROWS = 4096;
+const fields = ["resource", "input", "effect", "evidence"];
+
+function need(ok, reason) {
+  if (!ok) throw new Error(reason);
+}
+
+function digest(value) {
+  need(typeof value === "string" && /^sha256:[0-9a-f]{64}$/.test(value), "INVALID_DIGEST");
+  return value;
+}
+
+function region(value) {
+  need(typeof value === "string" && /^region-[0-5]$/.test(value), "INVALID_REGION");
+  return value;
+}
+
+function shardOf(resource) {
+  const hash = domainHash(DOMAIN + ":shard", digest(resource));
+  return Number.parseInt(hash.slice(7, 15), 16) % SHARDS;
+}
+
+function eventRoots(event) {
+  need(event && Object.getPrototypeOf(event) === Object.prototype, "INVALID_DELIVERY");
+  const descriptors = Object.getOwnPropertyDescriptors(event);
+  need(Reflect.ownKeys(descriptors).length === fields.length, "INVALID_DELIVERY");
+  return fields.map(key => digest(descriptors[key]?.value));
+}
+
+// Separate initialization from recovery. Missing files and stale retained
+// checkpoints must fail before the first new delivery. No repair or eviction.
+export function createInbox(path, capacity) {
+  need(Number.isSafeInteger(capacity) && capacity > 0 && capacity <= MAX_ROWS, "INVALID_CAPACITY");
+  closeSync(openSync(path, "wx", 0o600));
+  return connect(path, capacity);
+}
+
+export function openInbox(path, expectedRoot) {
+  need(lstatSync(path).isFile(), "MISSING_INBOX");
+  return connect(path, undefined, expectedRoot);
+}
+
+function connect(path, capacity, expectedRoot) {
+  const db = new DatabaseSync(path);
+  function transaction(work) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const value = work();
+      db.exec("COMMIT");
+      return value;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  try {
+    db.exec("PRAGMA busy_timeout=3000");
+    need(db.prepare("PRAGMA journal_mode=WAL").get().journal_mode === "wal", "WAL_REQUIRED");
+    need(db.prepare("PRAGMA max_page_count=4096").get().max_page_count === 4096, "DATABASE_LIMIT");
+    db.exec("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=64");
+    if (capacity !== undefined) transaction(() => {
+      db.exec("CREATE TABLE budget(capacity INTEGER NOT NULL) STRICT;" +
+        "CREATE TABLE routes(shard INTEGER PRIMARY KEY, owner TEXT NOT NULL, generation INTEGER NOT NULL) STRICT;" +
+        "CREATE TABLE messages(resource TEXT NOT NULL, input TEXT NOT NULL, effect TEXT NOT NULL, " +
+        "evidence TEXT NOT NULL, PRIMARY KEY(resource,input), UNIQUE(resource,effect)) STRICT");
+      db.prepare("INSERT INTO budget VALUES(?)").run(capacity);
+      const add = db.prepare("INSERT INTO routes VALUES(?, 'region-0', 1)");
+      for (let shard = 0; shard < SHARDS; shard++) add.run(shard);
+    });
+    const limit = db.prepare("SELECT capacity FROM budget").get().capacity;
+    need(Number.isSafeInteger(limit) && limit > 0 && limit <= MAX_ROWS, "INVALID_CAPACITY");
+    const lookup = db.prepare("SELECT owner,generation FROM routes WHERE shard=?");
+    const transfer = db.prepare("UPDATE routes SET owner=?, generation=generation+1 WHERE shard=?");
+    const find = db.prepare("SELECT input,effect,evidence FROM messages WHERE resource=? AND (input=? OR effect=?)");
+    const count = db.prepare("SELECT count(*) AS n FROM messages");
+    const insert = db.prepare("INSERT INTO messages VALUES(?,?,?,?)");
+
+    function route(resource) {
+      const shard = shardOf(resource);
+      const { owner, generation } = lookup.get(shard);
+      return Object.freeze({ claim_label: "[EXP]", shard, owner, generation });
+    }
+    function current(resource, ticket) {
+      const expected = route(resource);
+      need(ticket.shard === expected.shard && ticket.owner === expected.owner &&
+        ticket.generation === expected.generation, "STALE_WRITER");
+      return expected;
+    }
+    function move(resource, ticket, destination) {
+      const snapshot = { ...ticket };
+      region(destination);
+      return transaction(() => {
+        const { shard, owner, generation } = current(resource, snapshot);
+        need(destination !== owner, "SAME_OWNER");
+        need(generation < Number.MAX_SAFE_INTEGER, "GENERATION_LIMIT");
+        transfer.run(destination, shard);
+        return route(resource);
+      });
+    }
+    function deliver(ticket, event) {
+      const [resource, input, effect, evidence] = eventRoots(event);
+      const snapshot = { ...ticket };
+      return transaction(() => {
+        // Validate the route under the same database lock as both uniqueness
+        // checks. A move cannot interleave here. A stale replay also fails.
+        current(resource, snapshot);
+        const previous = find.get(resource, input, effect);
+        if (previous) {
+          return previous.input === input && previous.effect === effect && previous.evidence === evidence
+            ? "REPLAY" : "CONFLICT";
+        }
+        need(count.get().n < limit, "INBOX_FULL");
+        insert.run(resource, input, effect, evidence);
+        return "RECORDED";
+      });
+    }
+    function checkpoint() {
+      return transaction(() => {
+        const routes = db.prepare("SELECT * FROM routes ORDER BY shard").all();
+        const messages = db.prepare("SELECT * FROM messages ORDER BY resource,input").all();
+        need(routes.length === SHARDS && messages.length <= limit, "INVALID_INBOX");
+        const root = domainHash(DOMAIN + ":checkpoint", { limit, routes, messages });
+        return Object.freeze({ claim_label: "[EXP]", root, count: messages.length });
+      });
+    }
+    if (expectedRoot !== undefined) need(checkpoint().root === digest(expectedRoot), "CHECKPOINT_MISMATCH");
+    return Object.freeze({ route, move, deliver, checkpoint, close: () => db.close() });
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
