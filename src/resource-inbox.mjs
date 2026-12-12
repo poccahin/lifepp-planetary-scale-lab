@@ -7,6 +7,7 @@ import { domainHash } from "./canonical.mjs";
 const DOMAIN = "lifepp:scale-lab:resource-inbox:v1";
 const SHARDS = 64;
 const MAX_ROWS = 4096;
+const MAX_BATCH = 64;
 const fields = ["resource", "input", "effect", "evidence"];
 
 function need(ok, reason) {
@@ -33,6 +34,38 @@ function eventRoots(event) {
   const descriptors = Object.getOwnPropertyDescriptors(event);
   need(Reflect.ownKeys(descriptors).length === fields.length, "INVALID_DELIVERY");
   return fields.map(key => digest(descriptors[key]?.value));
+}
+
+// Snapshot plain data before opening the transaction. Do not run iterators,
+// getters or user callbacks while the writer lock is held.
+function batchFields(value, names) {
+  need(value && Object.getPrototypeOf(value) === Object.prototype, "INVALID_BATCH");
+  const props = Object.getOwnPropertyDescriptors(value);
+  need(Reflect.ownKeys(props).length === names.length, "INVALID_BATCH");
+  return names.map(name => {
+    const descriptor = props[name];
+    need(descriptor?.enumerable && Object.hasOwn(descriptor, "value"), "INVALID_BATCH");
+    return descriptor.value;
+  });
+}
+
+function snapshotBatch(items) {
+  need(Array.isArray(items) && Object.getPrototypeOf(items) === Array.prototype, "INVALID_BATCH");
+  const size = items.length;
+  need(size > 0 && size <= MAX_BATCH && Reflect.ownKeys(items).length === size + 1, "INVALID_BATCH");
+  const batch = [];
+  for (let index = 0; index < size; index++) {
+    const item = Object.getOwnPropertyDescriptor(items, index);
+    need(item?.enumerable && Object.hasOwn(item, "value"), "INVALID_BATCH");
+    const [ticket, event] = batchFields(item.value, ["ticket", "event"]);
+    const [label, shard, owner, generation] =
+      batchFields(ticket, ["claim_label", "shard", "owner", "generation"]);
+    need(label === "[EXP]" && Number.isSafeInteger(shard) && !Object.is(shard, -0) && shard >= 0 && shard < SHARDS &&
+      Number.isSafeInteger(generation) && generation > 0, "INVALID_TICKET");
+    const roots = batchFields(event, fields).map(digest);
+    batch.push({ ticket: { shard, owner: region(owner), generation }, roots });
+  }
+  return batch;
 }
 
 // Separate initialization from recovery. Missing files and stale retained
@@ -105,34 +138,49 @@ function connect(path, capacity, expectedRoot) {
         return route(resource);
       });
     }
+    function record(ticket, [resource, input, effect, evidence]) {
+      // The route and both uniqueness checks share the same writer lock.
+      current(resource, ticket);
+      const previous = find.get(resource, input, effect);
+      if (previous) {
+        return previous.input === input && previous.effect === effect && previous.evidence === evidence
+          ? "REPLAY" : "CONFLICT";
+      }
+      need(count.get().n < limit, "INBOX_FULL");
+      insert.run(resource, input, effect, evidence);
+      return "RECORDED";
+    }
     function deliver(ticket, event) {
-      const [resource, input, effect, evidence] = eventRoots(event);
+      const roots = eventRoots(event);
       const snapshot = { ...ticket };
+      return transaction(() => record(snapshot, roots));
+    }
+    function snapshotCheckpoint() {
+      const routes = db.prepare("SELECT * FROM routes ORDER BY shard").all();
+      const messages = db.prepare("SELECT * FROM messages ORDER BY resource,input").all();
+      need(routes.length === SHARDS && messages.length <= limit, "INVALID_INBOX");
+      const root = domainHash(DOMAIN + ":checkpoint", { limit, routes, messages });
+      return Object.freeze({ claim_label: "[EXP]", root, count: messages.length });
+    }
+    function deliverBatch(items) {
+      const batch = snapshotBatch(items);
       return transaction(() => {
-        // Validate the route under the same database lock as both uniqueness
-        // checks. A move cannot interleave here. A stale replay also fails.
-        current(resource, snapshot);
-        const previous = find.get(resource, input, effect);
-        if (previous) {
-          return previous.input === input && previous.effect === effect && previous.evidence === evidence
-            ? "REPLAY" : "CONFLICT";
+        let recorded = 0;
+        for (const { ticket, roots } of batch) {
+          const result = record(ticket, roots);
+          need(result !== "CONFLICT", "BATCH_CONFLICT");
+          if (result === "RECORDED") recorded++;
         }
-        need(count.get().n < limit, "INBOX_FULL");
-        insert.run(resource, input, effect, evidence);
-        return "RECORDED";
+        // Compute under the same lock. transaction returns only after COMMIT.
+        return Object.freeze({ claim_label: "[EXP]", recorded, replayed: batch.length - recorded,
+          checkpoint: snapshotCheckpoint() });
       });
     }
     function checkpoint() {
-      return transaction(() => {
-        const routes = db.prepare("SELECT * FROM routes ORDER BY shard").all();
-        const messages = db.prepare("SELECT * FROM messages ORDER BY resource,input").all();
-        need(routes.length === SHARDS && messages.length <= limit, "INVALID_INBOX");
-        const root = domainHash(DOMAIN + ":checkpoint", { limit, routes, messages });
-        return Object.freeze({ claim_label: "[EXP]", root, count: messages.length });
-      });
+      return transaction(snapshotCheckpoint);
     }
     if (expectedRoot !== undefined) need(checkpoint().root === digest(expectedRoot), "CHECKPOINT_MISMATCH");
-    return Object.freeze({ route, move, deliver, checkpoint, close: () => db.close() });
+    return Object.freeze({ route, move, deliver, deliverBatch, checkpoint, close: () => db.close() });
   } catch (error) {
     db.close();
     throw error;

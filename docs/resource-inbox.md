@@ -41,6 +41,37 @@ An unsigned sample cannot authenticate its timing, host, or collection history.
 
 ## Invariants and limits
 
+### Atomic delivery on one database
+
+[EXP] `inbox.deliverBatch(items)` accepts one to 64 plain records of the
+form `{ ticket: inbox.route(event.resource), event }`. Each event has the
+same four opaque digests as a single delivery. Tickets come from the local
+inbox. They carry a shard, owner, generation and experiment label. They
+are not credentials. Do not send identity, authority or raw business data.
+
+[D] The inbox snapshots the data before starting a write transaction. It
+checks the current route for every item under that transaction, including
+copies. A new message occupies one row. An exact copy in storage or earlier
+in the batch occupies none. One stale route, conflict or capacity failure
+rolls back the whole batch across all affected local shards. Conflicts
+raise `BATCH_CONFLICT`. A single `deliver` still returns `CONFLICT`.
+
+[EXP] The response contains `claim_label`, `recorded`, `replayed` and the
+checkpoint of the resulting state. The checkpoint is calculated before
+releasing the lock and the caller receives it only after commit. The batch
+has no durable ID or new table. A replay can return different counts or a
+newer checkpoint as the inbox changes. When an acknowledgment is lost,
+reconcile against the intact database and a trusted current route. An
+unconfirmed outcome must not cause external execution.
+
+[EXP] Run `node --test test/inbox-batch.test.mjs test/inbox-sequences.test.mjs`
+to compare boundary cases and all 729 three-step sequences over nine
+operations with a two-row memory model. Each step checks the ordered
+checkpoint. This bounded local test does not establish distributed atomicity
+or the freshness of an external checkpoint.
+
+### Shared limits
+
 - [D] A canonical resource digest determines one of 64 logical shards.
   The database retains one owner and increasing generation per shard.
   Handoff compares both fields under the same write lock as delivery.
