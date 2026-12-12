@@ -50,6 +50,30 @@ function reject(db, rows, error) {
   assert.deepEqual(db.checkpoint(), before);
 }
 
+test("[EXP] observations require a retained root and current routes even on an already open reader", t => {
+  const { db, reopen } = inbox(t);
+  const a = row(db, message(left, 0)), b = row(db, message(right, 0));
+  const before = db.checkpoint();
+  const reader = reopen(before.root);
+  const after = accept(db, [a], 1, 0);
+  assert.throws(() => reader.observeBatch([a]), /INVALID_DIGEST/);
+  assert.throws(() => reader.observeBatch([a], before.root), /CHECKPOINT_MISMATCH/);
+  const moved = db.move(left, a.ticket, "region-1");
+  const current = db.move(left, moved, a.ticket.owner);
+  const tip = db.checkpoint();
+  assert.throws(() => reader.observeBatch([b, a], after.root), /CHECKPOINT_MISMATCH/);
+  assert.throws(() => reader.observeBatch([b, a], tip.root), /STALE_WRITER/);
+  const fresh = { ...a, ticket: current };
+  const changed = { ...b, event: { ...b.event, evidence: digest("other") } };
+  const cross = { ...fresh, event: { ...a.event, effect: digest("changed") } };
+  const observed = reader.observeBatch([b, fresh, b, changed, cross], tip.root);
+  assert.deepEqual(observed, { claim_label: "[EXP]", checkpoint: tip,
+    observations: ["ABSENT", "MATCH", "ABSENT", "ABSENT", "CONFLICT"] });
+  assert.ok([observed, observed.observations, observed.checkpoint].every(Object.isFrozen));
+  assert.throws(() => reader.observeBatch(Array(65).fill(b), tip.root), /INVALID_BATCH/);
+  assert.deepEqual(db.checkpoint(), tip);
+});
+
 test("[EXP] the last conflict rolls back new rows in both shards, including in-batch conflicts", t => {
   const { db, reopen } = inbox(t);
   const first = message(left, 0), other = message(right, 0), next = message(left, 1);
