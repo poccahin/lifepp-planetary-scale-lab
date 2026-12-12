@@ -24,6 +24,7 @@ const workload = [
   [a, message(1, 4, "same input")], [message(1, 3, "changed")],
   "move", "stale", "reopen"
 ];
+const probes = [a, b, c, message(1, 4, "crossed"), message(1, 3, "changed")];
 
 function* sequences(prefix, remaining) {
   if (!remaining) yield prefix;
@@ -40,12 +41,19 @@ function expected(state) {
   return { claim_label: "[EXP]", root, count: messages.length };
 }
 
+function inspect(rows, item) {
+  if (rows.some(r => r.input === item.input && r.effect === item.effect && r.evidence === item.evidence)) return "MATCH";
+  if (rows.some(r => r.input === item.input || r.effect === item.effect)) return "CONFLICT";
+  return "ABSENT";
+}
+
 function apply(state, batch) {
   const rows = [...state.rows];
   for (const item of batch) {
     // Exact copies are idempotent. Both occupied sets include tentative rows.
-    if (rows.some(r => r.input === item.input && r.effect === item.effect && r.evidence === item.evidence)) continue;
-    if (rows.some(r => r.input === item.input || r.effect === item.effect)) return "BATCH_CONFLICT";
+    const status = inspect(rows, item);
+    if (status === "MATCH") continue;
+    if (status === "CONFLICT") return "BATCH_CONFLICT";
     if (rows.length === 2) return "INBOX_FULL";
     rows.push(item);
   }
@@ -81,7 +89,12 @@ test("[EXP] all 729 length-three traces agree with an independent two-row specif
           if (typeof result === "string") assert.throws(deliver, { message: result });
           else assert.deepEqual(deliver(), result);
         }
-        assert.deepEqual(db.checkpoint(), expected(state));
+        const checkpoint = expected(state);
+        const ticket = db.route(resource);
+        assert.deepEqual(db.observeBatch(probes.map(event => ({ ticket, event })), checkpoint.root), {
+          claim_label: "[EXP]", checkpoint, observations: probes.map(event => inspect(state.rows, event))
+        });
+        assert.deepEqual(db.checkpoint(), checkpoint);
       }
     } finally { db.close(); }
   }

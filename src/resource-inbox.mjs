@@ -138,16 +138,19 @@ function connect(path, capacity, expectedRoot) {
         return route(resource);
       });
     }
-    function record(ticket, [resource, input, effect, evidence]) {
+    function observe(ticket, [resource, input, effect, evidence]) {
       // The route and both uniqueness checks share the same writer lock.
       current(resource, ticket);
       const previous = find.get(resource, input, effect);
-      if (previous) {
-        return previous.input === input && previous.effect === effect && previous.evidence === evidence
-          ? "REPLAY" : "CONFLICT";
-      }
+      if (!previous) return "ABSENT";
+      return previous.input === input && previous.effect === effect && previous.evidence === evidence
+        ? "MATCH" : "CONFLICT";
+    }
+    function record(ticket, roots) {
+      const status = observe(ticket, roots);
+      if (status !== "ABSENT") return status === "MATCH" ? "REPLAY" : "CONFLICT";
       need(count.get().n < limit, "INBOX_FULL");
-      insert.run(resource, input, effect, evidence);
+      insert.run(...roots);
       return "RECORDED";
     }
     function deliver(ticket, event) {
@@ -176,11 +179,24 @@ function connect(path, capacity, expectedRoot) {
           checkpoint: snapshotCheckpoint() });
       });
     }
+    // Inspect committed rows without attempting delivery. The caller retains
+    // the expected root separately. Opening a handle with a pin only checks it
+    // at open time, so check again within the observation transaction.
+    function observeBatch(items, expectedRoot) {
+      digest(expectedRoot);
+      const batch = snapshotBatch(items);
+      return transaction(() => {
+        const checkpoint = snapshotCheckpoint();
+        need(checkpoint.root === expectedRoot, "CHECKPOINT_MISMATCH");
+        const observations = batch.map(({ ticket, roots }) => observe(ticket, roots));
+        return Object.freeze({ claim_label: "[EXP]", checkpoint, observations: Object.freeze(observations) });
+      });
+    }
     function checkpoint() {
       return transaction(snapshotCheckpoint);
     }
     if (expectedRoot !== undefined) need(checkpoint().root === digest(expectedRoot), "CHECKPOINT_MISMATCH");
-    return Object.freeze({ route, move, deliver, deliverBatch, checkpoint, close: () => db.close() });
+    return Object.freeze({ route, move, deliver, deliverBatch, observeBatch, checkpoint, close: () => db.close() });
   } catch (error) {
     db.close();
     throw error;

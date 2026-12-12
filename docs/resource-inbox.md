@@ -70,6 +70,30 @@ operations with a two-row memory model. Each step checks the ordered
 checkpoint. This bounded local test does not establish distributed atomicity
 or the freshness of an external checkpoint.
 
+### Observing rows after a missing reply
+
+[EXP] Use `inbox.observeBatch(items, expectedRoot)` with one to 64 items in
+the same format as `deliverBatch`. Obtain a trusted checkpoint root separately
+and refresh all local route tickets after migration. The reader checks that
+root again inside a single SQLite transaction, even on a previously opened
+handle. A different checkpoint or any stale ticket fails the whole read.
+The transaction takes the same writer lock as delivery and never inserts,
+updates or deletes a row.
+
+[D] The result contains the checkpoint and one observation per item in input
+order. `MATCH` means all four digests are present together. `CONFLICT` means
+the same resource and input or effect are occupied by a different tuple.
+`ABSENT` means neither pair is occupied in this snapshot. Items are compared
+only with committed rows. Two queries about an absent input both see absence.
+The result cannot identify the writer or establish whether a particular
+batch committed. Keep uncertain outcomes quarantined. An absent row gives
+no permission to retry an effect.
+
+[EXP] The sequence test now checks these observations after each step.
+Run `node --test test/inbox-observe-crash.test.mjs` to compare a missing
+reply before and after a local two-shard commit. A retained root in this
+test comes from a local control and has no independent authority.
+
 ### Shared limits
 
 - [D] A canonical resource digest determines one of 64 logical shards.
