@@ -49,7 +49,15 @@ function batchFields(value, names) {
   });
 }
 
-function snapshotBatch(items) {
+function snapshotTicket(ticket) {
+  const [label, shard, owner, generation] =
+    batchFields(ticket, ["claim_label", "shard", "owner", "generation"]);
+  need(label === "[EXP]" && Number.isSafeInteger(shard) && !Object.is(shard, -0) && shard >= 0 && shard < SHARDS &&
+    Number.isSafeInteger(generation) && generation > 0, "INVALID_TICKET");
+  return { shard, owner: region(owner), generation };
+}
+
+function snapshotList(items, decode) {
   need(Array.isArray(items) && Object.getPrototypeOf(items) === Array.prototype, "INVALID_BATCH");
   const size = items.length;
   need(size > 0 && size <= MAX_BATCH && Reflect.ownKeys(items).length === size + 1, "INVALID_BATCH");
@@ -57,15 +65,23 @@ function snapshotBatch(items) {
   for (let index = 0; index < size; index++) {
     const item = Object.getOwnPropertyDescriptor(items, index);
     need(item?.enumerable && Object.hasOwn(item, "value"), "INVALID_BATCH");
-    const [ticket, event] = batchFields(item.value, ["ticket", "event"]);
-    const [label, shard, owner, generation] =
-      batchFields(ticket, ["claim_label", "shard", "owner", "generation"]);
-    need(label === "[EXP]" && Number.isSafeInteger(shard) && !Object.is(shard, -0) && shard >= 0 && shard < SHARDS &&
-      Number.isSafeInteger(generation) && generation > 0, "INVALID_TICKET");
-    const roots = batchFields(event, fields).map(digest);
-    batch.push({ ticket: { shard, owner: region(owner), generation }, roots });
+    batch.push(decode(item.value));
   }
   return batch;
+}
+
+function snapshotBatch(items) {
+  return snapshotList(items, item => {
+    const [ticket, event] = batchFields(item, ["ticket", "event"]);
+    return { ticket: snapshotTicket(ticket), roots: batchFields(event, fields).map(digest) };
+  });
+}
+
+function snapshotMoves(items) {
+  return snapshotList(items, item => {
+    const [resource, ticket, destination] = batchFields(item, ["resource", "ticket", "destination"]);
+    return { resource: digest(resource), ticket: snapshotTicket(ticket), destination: region(destination) };
+  });
 }
 
 // Separate initialization from recovery. Missing files and stale retained
@@ -127,16 +143,17 @@ function connect(path, capacity, expectedRoot) {
         ticket.generation === expected.generation, "STALE_WRITER");
       return expected;
     }
+    function handoff(resource, ticket, destination) {
+      const { shard, owner, generation } = current(resource, ticket);
+      need(destination !== owner, "SAME_OWNER");
+      need(generation < Number.MAX_SAFE_INTEGER, "GENERATION_LIMIT");
+      need(transfer.run(destination, shard).changes === 1, "INVALID_INBOX");
+      return route(resource);
+    }
     function move(resource, ticket, destination) {
       const snapshot = { ...ticket };
       region(destination);
-      return transaction(() => {
-        const { shard, owner, generation } = current(resource, snapshot);
-        need(destination !== owner, "SAME_OWNER");
-        need(generation < Number.MAX_SAFE_INTEGER, "GENERATION_LIMIT");
-        transfer.run(destination, shard);
-        return route(resource);
-      });
+      return transaction(() => handoff(resource, snapshot, destination));
     }
     function observe(ticket, [resource, input, effect, evidence]) {
       // The route and both uniqueness checks share the same writer lock.
@@ -165,17 +182,42 @@ function connect(path, capacity, expectedRoot) {
       const root = domainHash(DOMAIN + ":checkpoint", { limit, routes, messages });
       return Object.freeze({ claim_label: "[EXP]", root, count: messages.length });
     }
+    function recordBatch(batch) {
+      let recorded = 0;
+      for (const { ticket, roots } of batch) {
+        const result = record(ticket, roots);
+        need(result !== "CONFLICT", "BATCH_CONFLICT");
+        if (result === "RECORDED") recorded++;
+      }
+      return Object.freeze({ claim_label: "[EXP]", recorded, replayed: batch.length - recorded,
+        checkpoint: snapshotCheckpoint() });
+    }
     function deliverBatch(items) {
       const batch = snapshotBatch(items);
+      return transaction(() => recordBatch(batch));
+    }
+    // Compare the complete predecessor inside BEGIN IMMEDIATE. A valid route
+    // alone cannot detect a commit on a different shard. Never infer a pin.
+    function atRoot(expectedRoot, batch, work) {
       return transaction(() => {
-        let recorded = 0;
-        for (const { ticket, roots } of batch) {
-          const result = record(ticket, roots);
-          need(result !== "CONFLICT", "BATCH_CONFLICT");
-          if (result === "RECORDED") recorded++;
-        }
-        // Compute under the same lock. transaction returns only after COMMIT.
-        return Object.freeze({ claim_label: "[EXP]", recorded, replayed: batch.length - recorded,
+        const checkpoint = snapshotCheckpoint();
+        need(checkpoint.root === expectedRoot, "CHECKPOINT_MISMATCH");
+        return work(batch, checkpoint);
+      });
+    }
+    function deliverBatchAt(items, expectedRoot) {
+      return atRoot(digest(expectedRoot), snapshotBatch(items), recordBatch);
+    }
+    function moveBatchAt(items, expectedRoot) {
+      return atRoot(digest(expectedRoot), snapshotMoves(items), moves => {
+        const shards = new Set();
+        const tickets = moves.map(({ resource, ticket, destination }) => {
+          const shard = shardOf(resource);
+          need(!shards.has(shard), "DUPLICATE_SHARD");
+          shards.add(shard);
+          return handoff(resource, ticket, destination);
+        });
+        return Object.freeze({ claim_label: "[EXP]", tickets: Object.freeze(tickets),
           checkpoint: snapshotCheckpoint() });
       });
     }
@@ -183,11 +225,7 @@ function connect(path, capacity, expectedRoot) {
     // the expected root separately. Opening a handle with a pin only checks it
     // at open time, so check again within the observation transaction.
     function observeBatch(items, expectedRoot) {
-      digest(expectedRoot);
-      const batch = snapshotBatch(items);
-      return transaction(() => {
-        const checkpoint = snapshotCheckpoint();
-        need(checkpoint.root === expectedRoot, "CHECKPOINT_MISMATCH");
+      return atRoot(digest(expectedRoot), snapshotBatch(items), (batch, checkpoint) => {
         const observations = batch.map(({ ticket, roots }) => observe(ticket, roots));
         return Object.freeze({ claim_label: "[EXP]", checkpoint, observations: Object.freeze(observations) });
       });
@@ -196,7 +234,8 @@ function connect(path, capacity, expectedRoot) {
       return transaction(snapshotCheckpoint);
     }
     if (expectedRoot !== undefined) need(checkpoint().root === digest(expectedRoot), "CHECKPOINT_MISMATCH");
-    return Object.freeze({ route, move, deliver, deliverBatch, observeBatch, checkpoint, close: () => db.close() });
+    return Object.freeze({ route, move, deliver, deliverBatch, deliverBatchAt, moveBatchAt,
+      observeBatch, checkpoint, close: () => db.close() });
   } catch (error) {
     db.close();
     throw error;

@@ -94,6 +94,47 @@ Run `node --test test/inbox-observe-crash.test.mjs` to compare a missing
 reply before and after a local two-shard commit. A retained root in this
 test comes from a local control and has no independent authority.
 
+### Comparing the predecessor before a delivery or handoff
+
+[EXP] Use `deliverBatchAt(items, expectedRoot)` when a batch depends on an
+exact inbox snapshot. Its inputs and result match `deliverBatch` with one
+additional required SHA-256 root. The comparison covers the full inbox,
+including unrelated shards. A commit to another shard invalidates the old
+root even when all requested route tickets remain current.
+
+[EXP] Use `moveBatchAt(moves, expectedRoot)` to transfer between one and 64
+logical shards together. Each entry has exactly `resource`, `ticket` and
+`destination`. Supply the current ticket for that resource and a different
+region. Each shard may appear only once. Two distinct resource digests that
+map to one shard cause `DUPLICATE_SHARD`. A transfer increments the generation
+of the entire shard, including resources omitted from the batch. The result
+contains `claim_label`, the new `tickets` in input order and the resulting
+`checkpoint`. The transfer leaves all messages in place.
+
+[EXP] Both calls validate and copy the request before taking the write lock.
+Under `BEGIN IMMEDIATE` they compare the supplied root with the canonical
+checkpoint, check the route tickets and apply all changes or none. An old
+root produces `CHECKPOINT_MISMATCH` before processing any member. The new
+checkpoint is computed under the same lock and returned only after commit.
+If two changing operations use one predecessor, at most one may commit.
+A batch consisting entirely of exact replays leaves the root unchanged.
+
+[A] The host must retain and distribute the expected root separately.
+Opening at an earlier root does not pin subsequent calls. The existing
+`deliver`, `deliverBatch` and `move` calls still check routes without
+comparing a supplied checkpoint. Use the new methods for all writers that
+must share this precondition. They do not prevent an older writer using
+the original interface or a simultaneous restore of the file and the host's
+root. Never refresh an uncertain operation's root and retry automatically.
+Observe the retained history with the designated reader and keep external
+execution disabled. A checkpoint describes state and gives no delivery
+acknowledgement or external authority.
+
+[EXP] Run `node --test test/inbox-pinned*.test.mjs` for a two-process
+race on disjoint shards, bounded model comparison with 256 traces, and
+whole-batch rollback, alias, generation and boundary checks. The persistent
+file format and checkpoint hash domain remain unchanged.
+
 ### Shared limits
 
 - [D] A canonical resource digest determines one of 64 logical shards.
