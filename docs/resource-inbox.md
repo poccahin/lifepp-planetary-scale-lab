@@ -135,6 +135,42 @@ race on disjoint shards, bounded model comparison with 256 traces, and
 whole-batch rollback, alias, generation and boundary checks. The persistent
 file format and checkpoint hash domain remain unchanged.
 
+### Recovery after a lost delivery response
+
+[EXP] Before sending a changing batch, retain the complete predecessor
+checkpoint, the independently calculated successor and a recovery plan.
+Each plan entry is `{ ticket, event, prior }`. Use `"MATCH"` for rows already
+present and `"ABSENT"` for proposed inserts. Include each resource/input and
+resource/effect pair once, with at least one proposed insert. Use 1–64 entries.
+Keep the original plan and its `reconciliationRoot(plan, beforeRoot, afterRoot)`
+outside the inbox and the reply channel. This digest binds the exact order
+and includes unchanged rows. The endpoint roots alone cannot detect an
+omitted replay. Never derive the retained digest from an incoming message.
+
+[EXP] After losing the reply, use
+`reconcileInboxAt(path, plan, beforeRoot, afterRoot, expectedPlanRoot)` to
+open a read-only connection and close it after the check. On an existing
+handle use `inbox.reconcileBatchAt(plan, beforeRoot, afterRoot, expectedPlanRoot)`.
+Both check the full checkpoint, route generations and every planned row
+in one SQLite snapshot. A concurrent writer can make progress. They
+compute the opposite state in memory, retaining all unrelated rows, capacity
+and routes. No delivery or migration is attempted.
+
+| Observed state | Required relation | Observation |
+| --- | --- | --- |
+| Predecessor | Adding just the absent rows gives the pinned successor | `UNKNOWN` |
+| Successor | Removing just those same rows gives the pinned predecessor | `MATCH` |
+| Other checkpoint, stale ticket, conflict or inconsistent plan | Reject | Caller must preserve uncertainty |
+
+[A] Match records local state only. Another sender could have written
+the same rows. A delayed writer could still commit after a predecessor
+observation. Keep the missing response unresolved. Neither observation
+allows retry, execution or publication. If the host has progressed past
+these pins, use an independently retained newer checkpoint and current
+tickets for `observeBatch`. Do not rewind the file or replace old pins to
+force a match. This interface cannot detect joint rollback of file and
+external history. Local SQLite recovery can maintain its WAL.
+
 ### Shared limits
 
 - [D] A canonical resource digest determines one of 64 logical shards.
