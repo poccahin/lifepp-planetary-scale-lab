@@ -39,6 +39,37 @@ percentiles. A separate in-memory replay reconstructs the expected checkpoint
 from the recorded winners and final route. This tests internal consistency.
 An unsigned sample cannot authenticate its timing, host, or collection history.
 
+## Pin an effect across delivery routes
+
+[EXP] `pinEffectSlot` in `src/effect-slot.mjs` adapts reviewed opaque records
+to the existing inbox. Keep one canonical resource and effect pair outside
+the incoming messages. Pin the same pair on every writer, including after
+handoff. The resource determines the shard. The pair determines the conflict
+key even if the incoming records have different roots, inputs and decisions.
+
+```js
+const slot = pinEffectSlot({ resource, effect });
+const event = slot.event({ root, input, decision });
+const result = db.deliverBatchAt([{ ticket, event }], retainedCheckpoint);
+```
+
+Use nonzero lowercase SHA-256 digests with the `sha256:` prefix. Obtain the
+canonical input from the original record. Keep the root and the decision
+digest in the evidence. Neither a peer roster nor a namespace, session,
+region, transaction nonce or retry counter may supply the resource or
+effect key. The adapter rejects extra fields. It preserves the resource,
+input and effect bytes used by existing rows. An older encoding of evidence
+can therefore conflict with a new record but cannot occupy a second row
+for the same pair. Never rewrite the old evidence to make a replay match.
+
+[EXP] A batch conflict rolls back the batch. On an unknown outcome use
+the separately pinned read-only reconciliation procedure. The adapter
+does not validate the source of a digest, establish common physical
+identity across independently selected keys, enforce a divisible budget
+or synchronize separate databases. It cannot grant execution. Run
+`node --test test/effect-slot*.test.mjs` for the mapping, migration,
+four-process contention and compatibility cases.
+
 ## Invariants and limits
 
 ### Atomic delivery on one database
