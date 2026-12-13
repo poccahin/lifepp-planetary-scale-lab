@@ -193,6 +193,89 @@ export function reconcileRetirementAt(path, resource, stop, beforeRoot) {
   }
 }
 
+// [EXP] Review the complete inventory of the selected shards, including
+// enrolled resources with no messages. No signer, network or release path.
+const observationFlags = Object.freeze({ claim_label: "[EXP]", executionAuthorized: false,
+  retryAuthorized: false, productionAuthorized: false });
+const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+function snapshotInventory(value, pinned) {
+  const names = ["moves", "messages", "controls"];
+  if (pinned) names.push("beforeRoot", "afterRoot");
+  const [steps, rows, cells, beforeRoot, afterRoot] = batchFields(value, names);
+  const shards = new Set();
+  const moves = snapshotMoves(steps).map(({ resource, ticket, destination }) => {
+    const shard = shardOf(controlDigest(resource));
+    need(shard === ticket.shard, "STALE_WRITER");
+    need(!shards.has(shard), "DUPLICATE_SHARD");
+    need(ticket.owner !== destination, "SAME_OWNER");
+    need(ticket.generation < Number.MAX_SAFE_INTEGER, "GENERATION_LIMIT");
+    shards.add(shard);
+    return { resource, ticket: { claim_label: "[EXP]", ...ticket }, destination };
+  });
+
+  const registered = new Set();
+  const controls = snapshotList(cells, item => {
+    const [resource, stop] = batchFields(item, ["resource", "stop"]);
+    need(shards.has(shardOf(controlDigest(resource))) && !registered.has(resource), "INVALID_CONTROL");
+    registered.add(resource);
+    return { resource, stop: stop === null ? null : controlDigest(stop) };
+  }, MAX_ROWS).sort((a, b) => compare(a.resource, b.resource));
+  for (const { resource } of moves) need(registered.has(resource), "UNREGISTERED_RESOURCE");
+
+  // A complete selected inventory may legitimately have zero messages.
+  const inputs = new Set(), effects = new Set();
+  const empty = Array.isArray(rows) && Object.getPrototypeOf(rows) === Array.prototype &&
+    Object.getOwnPropertyDescriptor(rows, "length").value === 0 && Reflect.ownKeys(rows).length === 1;
+  const messages = empty ? [] : snapshotList(rows, item => {
+    const [resource, input, effect, evidence] = batchFields(item, fields).map(digest);
+    need(registered.has(resource), "UNREGISTERED_RESOURCE");
+    need(!inputs.has(resource + input) && !effects.has(resource + effect), "DUPLICATE_MANIFEST_ROW");
+    inputs.add(resource + input);
+    effects.add(resource + effect);
+    return { resource, input, effect, evidence };
+  }, MAX_ROWS).sort((a, b) => compare(a.resource + a.input, b.resource + b.input));
+
+  if (!pinned) return { moves, messages, controls };
+  need(controlDigest(beforeRoot) !== controlDigest(afterRoot), "NO_STATE_CHANGE");
+  return { moves, messages, controls, beforeRoot, afterRoot };
+}
+
+function handoffDigest(plan) {
+  return domainHash(DOMAIN + ":fenced-handoff", plan);
+}
+
+export function fencedHandoffRoot(plan) {
+  return handoffDigest(snapshotInventory(plan, true));
+}
+
+function checkedPlan(value, expected) {
+  const plan = snapshotInventory(value, true);
+  need(handoffDigest(plan) === controlDigest(expected), "PLAN_ROOT_MISMATCH");
+  return plan;
+}
+
+function readHandoff(path, plan) {
+  need(lstatSync(path).isFile(), "MISSING_INBOX");
+  const db = connect(path, undefined, undefined, { readOnly: true });
+  try {
+    return db.reviewHandoff(plan);
+  } finally {
+    db.close();
+  }
+}
+
+// The caller must supply the predecessor and separately reviewed inventory.
+// Review does not lock the future or give permission to execute a move.
+export function reviewFencedHandoff(path, inventory, beforeRoot) {
+  const plan = snapshotInventory(inventory, false);
+  return readHandoff(path, { ...plan, beforeRoot: controlDigest(beforeRoot) });
+}
+
+export function reconcileFencedHandoffAt(path, plan, expectedPlanRoot) {
+  return readHandoff(path, checkedPlan(plan, expectedPlanRoot));
+}
+
 function connect(path, capacity, expectedRoot, { readOnly = false, roster } = {}) {
   const db = new DatabaseSync(path, { readOnly });
   let fenced = false;
@@ -316,8 +399,10 @@ function connect(path, capacity, expectedRoot, { readOnly = false, roster } = {}
     function orderedMessages() {
       return db.prepare("SELECT * FROM messages ORDER BY resource,input").all();
     }
-    function snapshotCheckpoint(messages = orderedMessages(), fences) {
-      const routes = db.prepare("SELECT * FROM routes ORDER BY shard").all();
+    function orderedRoutes() {
+      return db.prepare("SELECT * FROM routes ORDER BY shard").all();
+    }
+    function snapshotCheckpoint(messages = orderedMessages(), fences, routes = orderedRoutes()) {
       need(routes.length === SHARDS && messages.length <= limit, "INVALID_INBOX");
       const root = fenced
         ? domainHash(DOMAIN + ":fenced-checkpoint", { limit, routes, messages, fences: fences ?? cells() })
@@ -402,6 +487,58 @@ function connect(path, capacity, expectedRoot, { readOnly = false, roster } = {}
         return transferBatch(moves);
       });
     }
+    // All rows come from one SQLite snapshot. Check both directions of
+    // the transition by changing only the reviewed owner/generation pairs.
+    // An identical final state does not identify the process that wrote it.
+    function reviewTransition(plan, allowAfter) {
+      need(fenced, "FENCED_INBOX_REQUIRED");
+      const messages = orderedMessages(), fences = cells(), routes = orderedRoutes();
+      const checkpoint = snapshotCheckpoint(messages, fences, routes);
+      const applied = allowAfter && checkpoint.root === plan.afterRoot;
+      need(applied || checkpoint.root === plan.beforeRoot, "CHECKPOINT_MISMATCH");
+
+      const selected = new Set(plan.moves.map(x => x.ticket.shard));
+      const included = row => selected.has(shardOf(row.resource));
+      const controls = fences.filter(included);
+      need(controls.length === plan.controls.length && controls.every((cell, i) =>
+        cell.resource === plan.controls[i].resource && cell.stop === (plan.controls[i].stop ?? EMPTY)),
+        "CONTROL_MISMATCH");
+      const retained = messages.filter(included);
+      need(retained.length === plan.messages.length && retained.every((row, i) =>
+        fields.every(key => row[key] === plan.messages[i][key])), "MANIFEST_MISMATCH");
+
+      const opposite = routes.slice();
+      for (const { ticket, destination } of plan.moves) {
+        const { shard, owner, generation } = ticket;
+        const prior = { shard, owner, generation };
+        const next = { shard, owner: destination, generation: generation + 1 };
+        const required = applied ? next : prior;
+        const actual = routes[shard];
+        need(actual.shard === shard && actual.owner === required.owner &&
+          actual.generation === required.generation, "STALE_WRITER");
+        opposite[shard] = applied ? prior : next;
+      }
+      const otherRoot = snapshotCheckpoint(messages, fences, opposite).root;
+      if (plan.afterRoot === undefined) {
+        need(otherRoot !== plan.beforeRoot, "NO_STATE_CHANGE");
+        return Object.freeze({ ...observationFlags, beforeRoot: plan.beforeRoot, afterRoot: otherRoot,
+          planRoot: handoffDigest({ ...plan, afterRoot: otherRoot }) });
+      }
+      need(otherRoot === (applied ? plan.beforeRoot : plan.afterRoot), "CHECKPOINT_MISMATCH");
+      return Object.freeze({ ...observationFlags, observation: applied ? "MATCH" : "UNKNOWN",
+        checkpoint, planRoot: handoffDigest(plan) });
+    }
+
+    function moveFencedBatchAt(value, expectedPlanRoot) {
+      const plan = checkedPlan(value, expectedPlanRoot);
+      return transaction(() => {
+        reviewTransition(plan, false);
+        const { tickets, checkpoint } = transferBatch(plan.moves);
+        need(checkpoint.root === plan.afterRoot, "CHECKPOINT_MISMATCH");
+        return Object.freeze({ ...observationFlags, status: "MOVED",
+          planRoot: expectedPlanRoot, checkpoint, tickets });
+      });
+    }
     // Inspect committed rows without attempting delivery. The caller retains
     // the expected root separately. Opening a handle with a pin only checks it
     // at open time, so check again within the observation transaction.
@@ -456,7 +593,8 @@ function connect(path, capacity, expectedRoot, { readOnly = false, roster } = {}
       return transaction(snapshotCheckpoint);
     }
     if (expectedRoot !== undefined) need(checkpoint().root === digest(expectedRoot), "CHECKPOINT_MISMATCH");
-    const control = readOnly ? { reconcileStop } : fenced ? { retire } : {};
+    const control = readOnly ? { reconcileStop, reviewHandoff: plan => transaction(() => reviewTransition(plan, true)) }
+      : fenced ? { retire, moveFencedBatchAt } : {};
     return Object.freeze({ ...control, route, move, deliver, deliverBatch, deliverBatchAt, moveBatchAt,
       moveReviewedBatchAt, observeBatch, reconcileBatchAt, checkpoint, close: () => db.close() });
   } catch (error) {

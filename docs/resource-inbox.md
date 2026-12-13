@@ -299,3 +299,64 @@ It reports MATCH only when clearing that exact cell reproduces the entire
 predecessor, or UNKNOWN when the predecessor remains unchanged. Other
 intervening changes require separate reconciliation. A match proves only
 the observed local transition. Neither result authorizes a retry or effect.
+
+### Reviewing the stop inventory at a shard handoff
+
+[EXP] Use this optional path for fenced inboxes when both the sending
+and receiving controllers must check an exact local transition. The
+message-only inventory above cannot enumerate a registered resource
+that has never sent a message. Include every such resource, even on
+an otherwise empty shard. Do not derive the expected inventory from
+the result of a transfer.
+
+- `moves` is the existing ordered list of 1 to 64 moves. Each names a
+  registered resource, its complete current ticket and a new region.
+  Only one move per shard is allowed.
+- `controls` contains exactly one `{ resource, stop }` for each registered
+  resource on every selected shard. Use null for an open cell and the
+  exact nonzero digest of the locally retained stop for a closed cell.
+  Omit all unselected shards. Open cells convey no execution rights.
+- `messages` contains every existing delivery on those shards, including
+  retained deliveries for closed cells. An empty list is allowed.
+  Reordering controls or messages leaves the plan root unchanged.
+  The order of moves determines the returned ticket order.
+
+[EXP] Hold the trusted path, resource identities, stop evidence and
+previous full checkpoint independently of the writers. The following
+steps operate on one intact database. Review and recovery open a
+read-only connection. Neither returns a writer.
+
+```js
+const inventory = { moves, messages, controls };
+const review = reviewFencedHandoff(path, inventory, beforeRoot);
+const plan = { ...inventory, beforeRoot, afterRoot: review.afterRoot };
+// Independently verify and retain the exact plan and planRoot before dispatch.
+const result = db.moveFencedBatchAt(plan, review.planRoot);
+// After a lost response, inspect the state without submitting another move.
+const observed = reconcileFencedHandoffAt(path, plan, review.planRoot);
+```
+
+[D] The plan root binds both complete checkpoint roots and the inventory
+using the domain `lifepp:scale-lab:resource-inbox:v1:fenced-handoff`.
+Use `fencedHandoffRoot(plan)` to recompute it. Controls are sorted by
+resource, messages by resource then input, using binary digest order.
+The expected successor differs only in owner and generation on the
+selected shards. The writer checks the inventory and the complete source
+root under BEGIN IMMEDIATE. It rolls the entire move back if the resulting
+checkpoint differs from the reviewed successor. A stop takes its own
+transaction and does not depend on movement or available message space.
+
+[EXP] Recovery verifies the same inventory, the actual tickets and the
+opposite checkpoint reconstructed by reversing or applying the reviewed
+route changes. Exact successor yields MATCH. Exact predecessor yields
+UNKNOWN. Any other state, including a later independent stop, requires
+separate reconciliation. An equivalent move by another writer can give
+the same state. Neither observation proves which process moved the shards
+or permits a retry. Never undo a stop to obtain a match.
+
+[A] Trusted reviewers must independently verify stop sources and pin the
+mapping to the entire resource. This interface compares opaque digests.
+It does not distribute notices, issue grants, replicate across physical
+nodes or enforce review on an older writer. The existing persistent
+insertion guard stays in force for those writers. Separate copies of the
+database or rollback of all external pins remain outside the model.
