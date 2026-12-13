@@ -254,3 +254,48 @@ independently reconciled. A stale file with its old root may still look valid.
 the meaning, completeness and freshness of the expected records independently.
 The operation grants no permission to execute. Existing handoff methods retain
 their original contracts. This opt-in check cannot force all callers to use it.
+
+## Retiring a resource across writer changes
+
+[EXP] `createFencedInbox(path, capacity, resources)` creates a separate opt-in
+format. Register 1 to 4,096 different, nonzero SHA-256 resource digests before
+processing messages. Each resource must have one canonical conflict identity
+across all aliases, routes and senders. Existing databases keep their previous
+format. There is no automatic upgrade or new resource enrollment on recovery.
+
+[EXP] A trusted local controller first verifies a withdrawal outside the
+inbox. It calls `retire(resource, stop)` with a stable, nonzero SHA-256 digest
+of that reviewed stop. The command is terminal for this resource, irrespective
+of the sender, input, grant or route. Use this operation only when the entire
+resource must remain closed. It cannot represent a partial withdrawal or
+subsequent reauthorization. The controller must independently retain the
+stop and keep delivery suspended on storage error or uncertainty.
+
+[EXP] Each resource has one preallocated control cell separate from the message
+budget. Changing it requires neither free message capacity nor a current writer
+ticket. The change and check occur under the same SQLite writer lock as
+delivery and handoff. A new stop returns RETIRED, the same stop returns
+REPLAY, and a different one fails with STOP_CONFLICT. Each success includes
+the current checkpoint. Message capacity does not reserve disk or WAL space.
+
+[EXP] A stale ticket still fails with STALE_WRITER. With the current ticket,
+exact old rows still compare as REPLAY and disagreements as CONFLICT.
+A new row for a retired or unregistered resource is rejected. A SQLite
+trigger applies this check even to the previous INSERT path. A batch that
+tries to add a closed input rolls back as a unit. A transfer changes routes
+within this same file and leaves controls in place. Its message manifest
+still covers messages only. The complete pinned root also covers the sorted
+resource roster and all stops. An ABSENT observation never grants permission.
+
+[EXP] Retain the full new root independently. Recover with
+`openInbox(path, expectedRoot)`. An old binary cannot verify the new root.
+Do not adopt its checkpoint, remove the SQLite guard or copy only messages
+on rollback. A storage owner capable of rewriting the schema, switching
+files, or rolling back both file and pin is outside the model.
+
+[EXP] If the reply was lost, `reconcileRetirementAt(path, resource, stop,
+beforeRoot)` is a read-only check against a separately retained predecessor.
+It reports MATCH only when clearing that exact cell reproduces the entire
+predecessor, or UNKNOWN when the predecessor remains unchanged. Other
+intervening changes require separate reconciliation. A match proves only
+the observed local transition. Neither result authorizes a retry or effect.

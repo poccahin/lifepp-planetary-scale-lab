@@ -158,11 +158,55 @@ export function reconcileInboxAt(path, items, beforeRoot, afterRoot, expectedPla
   }
 }
 
-function connect(path, capacity, expectedRoot, { readOnly = false } = {}) {
+// Fenced inboxes reserve one fixed-width control cell per resource before
+// accepting any traffic. The original inbox format and roots stay unchanged.
+const EMPTY = "sha256:" + "0".repeat(64);
+const fenceSchema = "CREATE TABLE fences(resource TEXT PRIMARY KEY, stop TEXT NOT NULL) STRICT";
+const guardSchema = "CREATE TRIGGER fence_delivery BEFORE INSERT ON messages BEGIN " +
+  "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM fences WHERE resource=NEW.resource) " +
+  "THEN RAISE(ABORT,'UNREGISTERED_RESOURCE') " +
+  "WHEN (SELECT stop FROM fences WHERE resource=NEW.resource)<>'" + EMPTY + "' " +
+  "THEN RAISE(ABORT,'RESOURCE_RETIRED') END; END";
+
+function controlDigest(value) {
+  need(digest(value) !== EMPTY, "EMPTY_DIGEST");
+  return value;
+}
+
+export function createFencedInbox(path, capacity, resources) {
+  const roster = snapshotList(resources, controlDigest, MAX_ROWS);
+  need(new Set(roster).size === roster.length, "DUPLICATE_RESOURCE");
+  need(Number.isSafeInteger(capacity) && capacity > 0 && capacity <= MAX_ROWS, "INVALID_CAPACITY");
+  closeSync(openSync(path, "wx", 0o600));
+  return connect(path, capacity, undefined, { roster });
+}
+
+// Read only. A lost reply can be attributed to this state transition only
+// when removing that one stop yields the entire independently retained root.
+export function reconcileRetirementAt(path, resource, stop, beforeRoot) {
+  need(lstatSync(path).isFile(), "MISSING_INBOX");
+  const inbox = connect(path, undefined, undefined, { readOnly: true });
+  try {
+    return inbox.reconcileStop(controlDigest(resource), controlDigest(stop), digest(beforeRoot));
+  } finally {
+    inbox.close();
+  }
+}
+
+function connect(path, capacity, expectedRoot, { readOnly = false, roster } = {}) {
   const db = new DatabaseSync(path, { readOnly });
+  let fenced = false;
+  function checkSchema() {
+    const schema = db.prepare("SELECT name,sql FROM sqlite_schema WHERE name IN ('fences','fence_delivery')").all();
+    if (schema.length === 0) return false;
+    need(schema.length === 2 && schema.some(row => row.name === "fences" && row.sql === fenceSchema) &&
+      schema.some(row => row.name === "fence_delivery" && row.sql === guardSchema), "INVALID_FENCES");
+    return true;
+  }
   function transaction(work) {
     db.exec("BEGIN IMMEDIATE");
     try {
+      if (fenced) need(checkSchema(), "INVALID_FENCES");
       const value = work();
       db.exec("COMMIT");
       return value;
@@ -186,10 +230,37 @@ function connect(path, capacity, expectedRoot, { readOnly = false } = {}) {
         "CREATE TABLE routes(shard INTEGER PRIMARY KEY, owner TEXT NOT NULL, generation INTEGER NOT NULL) STRICT;" +
         "CREATE TABLE messages(resource TEXT NOT NULL, input TEXT NOT NULL, effect TEXT NOT NULL, " +
         "evidence TEXT NOT NULL, PRIMARY KEY(resource,input), UNIQUE(resource,effect)) STRICT");
+      if (roster) {
+        db.exec(fenceSchema);
+        db.exec(guardSchema);
+        const cell = db.prepare("INSERT INTO fences VALUES(?,?)");
+        for (const resource of roster) cell.run(resource, EMPTY);
+      }
       db.prepare("INSERT INTO budget VALUES(?)").run(capacity);
       const add = db.prepare("INSERT INTO routes VALUES(?, 'region-0', 1)");
       for (let shard = 0; shard < SHARDS; shard++) add.run(shard);
     });
+    // The trigger also runs for INSERTs made by the previous writer binary.
+    // Neither a subsequent handoff nor a restart can clear a control cell.
+    fenced = checkSchema();
+    if (fenced && !roster && !readOnly) digest(expectedRoot);
+    const controls = fenced ? db.prepare("SELECT resource,stop FROM fences ORDER BY resource") : null;
+    const lookupStop = fenced ? db.prepare("SELECT stop FROM fences WHERE resource=?") : null;
+    function cells() {
+      const rows = controls.all();
+      need(rows.length > 0 && rows.length <= MAX_ROWS, "INVALID_FENCES");
+      for (const row of rows) {
+        controlDigest(row.resource);
+        digest(row.stop);
+      }
+      return rows;
+    }
+    function stopFor(resource) {
+      need(fenced, "FENCED_INBOX_REQUIRED");
+      const cell = lookupStop.get(resource);
+      need(cell, "UNREGISTERED_RESOURCE");
+      return digest(cell.stop);
+    }
     const limit = db.prepare("SELECT capacity FROM budget").get().capacity;
     need(Number.isSafeInteger(limit) && limit > 0 && limit <= MAX_ROWS, "INVALID_CAPACITY");
     const lookup = db.prepare("SELECT owner,generation FROM routes WHERE shard=?");
@@ -232,6 +303,7 @@ function connect(path, capacity, expectedRoot, { readOnly = false } = {}) {
     function record(ticket, roots) {
       const status = observe(ticket, roots);
       if (status !== "ABSENT") return status === "MATCH" ? "REPLAY" : "CONFLICT";
+      if (fenced) need(stopFor(roots[0]) === EMPTY, "RESOURCE_RETIRED");
       need(count.get().n < limit, "INBOX_FULL");
       insert.run(...roots);
       return "RECORDED";
@@ -244,11 +316,41 @@ function connect(path, capacity, expectedRoot, { readOnly = false } = {}) {
     function orderedMessages() {
       return db.prepare("SELECT * FROM messages ORDER BY resource,input").all();
     }
-    function snapshotCheckpoint(messages = orderedMessages()) {
+    function snapshotCheckpoint(messages = orderedMessages(), fences) {
       const routes = db.prepare("SELECT * FROM routes ORDER BY shard").all();
       need(routes.length === SHARDS && messages.length <= limit, "INVALID_INBOX");
-      const root = domainHash(DOMAIN + ":checkpoint", { limit, routes, messages });
+      const root = fenced
+        ? domainHash(DOMAIN + ":fenced-checkpoint", { limit, routes, messages, fences: fences ?? cells() })
+        : domainHash(DOMAIN + ":checkpoint", { limit, routes, messages });
       return Object.freeze({ claim_label: "[EXP]", root, count: messages.length });
+    }
+    function retire(resource, stop) {
+      controlDigest(resource);
+      controlDigest(stop);
+      return transaction(() => {
+        const prior = stopFor(resource);
+        need(prior === EMPTY || prior === stop, "STOP_CONFLICT");
+        if (prior === EMPTY) {
+          const update = db.prepare("UPDATE fences SET stop=? WHERE resource=? AND stop=?");
+          need(update.run(stop, resource, EMPTY).changes === 1 && stopFor(resource) === stop, "INVALID_FENCES");
+        }
+        return Object.freeze({ claim_label: "[EXP]", status: prior === EMPTY ? "RETIRED" : "REPLAY",
+          checkpoint: snapshotCheckpoint(), executionAuthorized: false, retryAuthorized: false,
+          productionAuthorized: false });
+      });
+    }
+    function reconcileStop(resource, stop, beforeRoot) {
+      return transaction(() => {
+        const saved = stopFor(resource);
+        need(saved === EMPTY || saved === stop, "STOP_CONFLICT");
+        const rows = cells();
+        const messages = orderedMessages();
+        const checkpoint = snapshotCheckpoint(messages, rows);
+        const restored = rows.map(row => row.resource === resource ? { resource, stop: EMPTY } : row);
+        need(snapshotCheckpoint(messages, restored).root === beforeRoot, "CHECKPOINT_MISMATCH");
+        return Object.freeze({ claim_label: "[EXP]", observation: saved === stop ? "MATCH" : "UNKNOWN",
+          checkpoint, executionAuthorized: false, retryAuthorized: false, productionAuthorized: false });
+      });
     }
     function recordBatch(batch) {
       let recorded = 0;
@@ -326,6 +428,9 @@ function connect(path, capacity, expectedRoot, { readOnly = false } = {}) {
           need(observe(ticket, roots) === (applied ? "MATCH" : prior), "PLAN_MISMATCH");
           if (prior === "ABSENT") {
             const [resource, input, effect, evidence] = roots;
+            // A closed cell cannot be the unchanged predecessor of an
+            // insertion. Matching digests alone would describe an impossible batch.
+            if (fenced) need(stopFor(resource) === EMPTY, "RESOURCE_RETIRED");
             inserted.set(resource + input, { resource, input, effect, evidence });
           }
         }
@@ -351,7 +456,8 @@ function connect(path, capacity, expectedRoot, { readOnly = false } = {}) {
       return transaction(snapshotCheckpoint);
     }
     if (expectedRoot !== undefined) need(checkpoint().root === digest(expectedRoot), "CHECKPOINT_MISMATCH");
-    return Object.freeze({ route, move, deliver, deliverBatch, deliverBatchAt, moveBatchAt,
+    const control = readOnly ? { reconcileStop } : fenced ? { retire } : {};
+    return Object.freeze({ ...control, route, move, deliver, deliverBatch, deliverBatchAt, moveBatchAt,
       moveReviewedBatchAt, observeBatch, reconcileBatchAt, checkpoint, close: () => db.close() });
   } catch (error) {
     db.close();
