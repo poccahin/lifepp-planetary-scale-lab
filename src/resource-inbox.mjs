@@ -77,6 +77,38 @@ function snapshotBatch(items) {
   });
 }
 
+// A recovery plan names each logical input and effect once, even if the
+// original sender transmitted the same delivery more than once.
+function snapshotPlan(items) {
+  const inputs = new Set();
+  const effects = new Set();
+  const plan = snapshotList(items, item => {
+    const [ticket, event, prior] = batchFields(item, ["ticket", "event", "prior"]);
+    need(prior === "ABSENT" || prior === "MATCH", "INVALID_PRIOR");
+    const roots = batchFields(event, fields).map(digest);
+    const [resource, input, effect] = roots;
+    const inputKey = resource + input;
+    const effectKey = resource + effect;
+    need(!inputs.has(inputKey) && !effects.has(effectKey), "OVERLAPPING_PLAN");
+    inputs.add(inputKey);
+    effects.add(effectKey);
+    return { ticket: snapshotTicket(ticket), roots, prior };
+  });
+  need(plan.some(row => row.prior === "ABSENT"), "NO_STATE_CHANGE");
+  return plan;
+}
+
+function planRoot(plan, beforeRoot, afterRoot) {
+  need(digest(beforeRoot) !== digest(afterRoot), "NO_STATE_CHANGE");
+  return domainHash(DOMAIN + ":reconciliation", { beforeRoot, afterRoot, plan });
+}
+
+// Retain this digest before dispatch. An unchanged row leaves no delta
+// between the two checkpoints, so they cannot identify its omission.
+export function reconciliationRoot(items, beforeRoot, afterRoot) {
+  return planRoot(snapshotPlan(items), beforeRoot, afterRoot);
+}
+
 function snapshotMoves(items) {
   return snapshotList(items, item => {
     const [resource, ticket, destination] = batchFields(item, ["resource", "ticket", "destination"]);
@@ -114,8 +146,20 @@ export function openInbox(path, expectedRoot) {
   return connect(path, undefined, expectedRoot);
 }
 
-function connect(path, capacity, expectedRoot) {
-  const db = new DatabaseSync(path);
+// Recovery must not guess which root to open at or return a writer handle.
+// The only operation checks both supplied pins inside one transaction.
+export function reconcileInboxAt(path, items, beforeRoot, afterRoot, expectedPlanRoot) {
+  need(lstatSync(path).isFile(), "MISSING_INBOX");
+  const inbox = connect(path, undefined, undefined, { readOnly: true });
+  try {
+    return inbox.reconcileBatchAt(items, beforeRoot, afterRoot, expectedPlanRoot);
+  } finally {
+    inbox.close();
+  }
+}
+
+function connect(path, capacity, expectedRoot, { readOnly = false } = {}) {
+  const db = new DatabaseSync(path, { readOnly });
   function transaction(work) {
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -129,9 +173,14 @@ function connect(path, capacity, expectedRoot) {
   }
   try {
     db.exec("PRAGMA busy_timeout=3000");
-    need(db.prepare("PRAGMA journal_mode=WAL").get().journal_mode === "wal", "WAL_REQUIRED");
-    need(db.prepare("PRAGMA max_page_count=4096").get().max_page_count === 4096, "DATABASE_LIMIT");
-    db.exec("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=64");
+    if (readOnly) {
+      need(db.prepare("PRAGMA journal_mode").get().journal_mode === "wal", "WAL_REQUIRED");
+      need(db.prepare("PRAGMA page_count").get().page_count <= 4096, "DATABASE_LIMIT");
+    } else {
+      need(db.prepare("PRAGMA journal_mode=WAL").get().journal_mode === "wal", "WAL_REQUIRED");
+      need(db.prepare("PRAGMA max_page_count=4096").get().max_page_count === 4096, "DATABASE_LIMIT");
+      db.exec("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=64");
+    }
     if (capacity !== undefined) transaction(() => {
       db.exec("CREATE TABLE budget(capacity INTEGER NOT NULL) STRICT;" +
         "CREATE TABLE routes(shard INTEGER PRIMARY KEY, owner TEXT NOT NULL, generation INTEGER NOT NULL) STRICT;" +
@@ -260,12 +309,50 @@ function connect(path, capacity, expectedRoot) {
         return Object.freeze({ claim_label: "[EXP]", checkpoint, observations: Object.freeze(observations) });
       });
     }
+    // Resolve the *state* of a possible delivery without issuing it. The
+    // caller retains both roots and the plan before dispatch. Reconstruct
+    // the opposite side so two unrelated but individually valid snapshots
+    // cannot be treated as one batch transition.
+    function reconcileBatchAt(items, beforeRoot, afterRoot, expectedPlanRoot) {
+      const plan = snapshotPlan(items);
+      need(planRoot(plan, beforeRoot, afterRoot) === digest(expectedPlanRoot), "PLAN_ROOT_MISMATCH");
+      return transaction(() => {
+        const rows = orderedMessages();
+        const checkpoint = snapshotCheckpoint(rows);
+        const applied = checkpoint.root === afterRoot;
+        need(applied || checkpoint.root === beforeRoot, "CHECKPOINT_MISMATCH");
+        const inserted = new Map();
+        for (const { ticket, roots, prior } of plan) {
+          need(observe(ticket, roots) === (applied ? "MATCH" : prior), "PLAN_MISMATCH");
+          if (prior === "ABSENT") {
+            const [resource, input, effect, evidence] = roots;
+            inserted.set(resource + input, { resource, input, effect, evidence });
+          }
+        }
+        let opposite;
+        if (applied) {
+          opposite = rows.filter(row => !inserted.has(row.resource + row.input));
+          need(opposite.length + inserted.size === rows.length, "PLAN_MISMATCH");
+        } else {
+          // Digests are fixed-length ASCII. Use the same byte order as
+          // SQLite ORDER BY resource,input, independent of the host locale.
+          opposite = [...rows, ...inserted.values()].sort((a, b) => {
+            const x = a.resource + a.input;
+            const y = b.resource + b.input;
+            return x < y ? -1 : x > y ? 1 : 0;
+          });
+        }
+        need(snapshotCheckpoint(opposite).root === (applied ? beforeRoot : afterRoot), "PLAN_MISMATCH");
+        return Object.freeze({ claim_label: "[EXP]", observation: applied ? "MATCH" : "UNKNOWN",
+          checkpoint, executionAuthorized: false, retryAuthorized: false, productionAuthorized: false });
+      });
+    }
     function checkpoint() {
       return transaction(snapshotCheckpoint);
     }
     if (expectedRoot !== undefined) need(checkpoint().root === digest(expectedRoot), "CHECKPOINT_MISMATCH");
     return Object.freeze({ route, move, deliver, deliverBatch, deliverBatchAt, moveBatchAt,
-      moveReviewedBatchAt, observeBatch, checkpoint, close: () => db.close() });
+      moveReviewedBatchAt, observeBatch, reconcileBatchAt, checkpoint, close: () => db.close() });
   } catch (error) {
     db.close();
     throw error;
