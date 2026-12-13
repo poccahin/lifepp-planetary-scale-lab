@@ -157,3 +157,33 @@ file format and checkpoint hash domain remain unchanged.
   No partition-tolerant replication, independent checkpoint service, proof of
   exactly-once execution, live multi-node acceptance or production gate is
   provided.
+
+### Moving nonempty shards with a reviewed inventory
+
+[EXP] Use `moveReviewedBatchAt(moves, events, expectedRoot)` when the recipient
+requires a specific inventory before taking over. Supply the existing
+`moveBatchAt` arguments and an independently retained list of plain event
+objects, each with exactly `resource`, `input`, `effect` and `evidence` digests.
+Do not construct the expected inventory from the transfer response. A route
+ticket belongs to the move, not to each inventory row.
+
+[EXP] Under the same writer lock, the inbox checks the full predecessor and
+compares the events with every message on the selected shards. Each selected
+shard must contain at least one message. A second resource on the same shard
+must be included even when another resource names the shard in the move.
+The list may be in any order. Repeated rows fail with `DUPLICATE_MANIFEST_ROW`.
+Missing, altered or additional rows fail with `MANIFEST_MISMATCH`. A malformed
+list, an empty list or one larger than the configured inbox capacity is
+invalid. The read-only inventory may include up to 4,096 rows. The limits of
+64 moves, deliveries or observations per batch are unchanged.
+
+[EXP] A valid transfer returns the same result as `moveBatchAt`. No inventory
+row is inserted and a failed transfer changes no ticket. If the sender expects
+two records and only one exists, the receiver cannot infer the second from the
+first. Keep an uncertain handoff quarantined until the new checkpoint has been
+independently reconciled. A stale file with its old root may still look valid.
+
+[EXP] The inbox checks equality of opaque local messages. The caller must check
+the meaning, completeness and freshness of the expected records independently.
+The operation grants no permission to execute. Existing handoff methods retain
+their original contracts. This opt-in check cannot force all callers to use it.

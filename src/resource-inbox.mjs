@@ -57,10 +57,10 @@ function snapshotTicket(ticket) {
   return { shard, owner: region(owner), generation };
 }
 
-function snapshotList(items, decode) {
+function snapshotList(items, decode, maxSize = MAX_BATCH) {
   need(Array.isArray(items) && Object.getPrototypeOf(items) === Array.prototype, "INVALID_BATCH");
   const size = items.length;
-  need(size > 0 && size <= MAX_BATCH && Reflect.ownKeys(items).length === size + 1, "INVALID_BATCH");
+  need(size > 0 && size <= maxSize && Reflect.ownKeys(items).length === size + 1, "INVALID_BATCH");
   const batch = [];
   for (let index = 0; index < size; index++) {
     const item = Object.getOwnPropertyDescriptor(items, index);
@@ -82,6 +82,23 @@ function snapshotMoves(items) {
     const [resource, ticket, destination] = batchFields(item, ["resource", "ticket", "destination"]);
     return { resource: digest(resource), ticket: snapshotTicket(ticket), destination: region(destination) };
   });
+}
+
+// The manifest covers every retained row on the selected shards, including
+// other resources sharing a shard. Check the same rows used for the root.
+function checkManifest(moves, manifest, messages) {
+  const selected = new Set(moves.map(move => shardOf(move.resource)));
+  const covered = new Set();
+  const pending = new Set(manifest);
+  need(pending.size === manifest.length, "DUPLICATE_MANIFEST_ROW");
+  for (const message of messages) {
+    const shard = shardOf(message.resource);
+    if (!selected.has(shard)) continue;
+    const key = JSON.stringify(fields.map(field => message[field]));
+    need(pending.delete(key), "MANIFEST_MISMATCH");
+    covered.add(shard);
+  }
+  need(pending.size === 0 && covered.size === selected.size, "MANIFEST_MISMATCH");
 }
 
 // Separate initialization from recovery. Missing files and stale retained
@@ -175,9 +192,11 @@ function connect(path, capacity, expectedRoot) {
       const snapshot = { ...ticket };
       return transaction(() => record(snapshot, roots));
     }
-    function snapshotCheckpoint() {
+    function orderedMessages() {
+      return db.prepare("SELECT * FROM messages ORDER BY resource,input").all();
+    }
+    function snapshotCheckpoint(messages = orderedMessages()) {
       const routes = db.prepare("SELECT * FROM routes ORDER BY shard").all();
-      const messages = db.prepare("SELECT * FROM messages ORDER BY resource,input").all();
       need(routes.length === SHARDS && messages.length <= limit, "INVALID_INBOX");
       const root = domainHash(DOMAIN + ":checkpoint", { limit, routes, messages });
       return Object.freeze({ claim_label: "[EXP]", root, count: messages.length });
@@ -200,25 +219,36 @@ function connect(path, capacity, expectedRoot) {
     // alone cannot detect a commit on a different shard. Never infer a pin.
     function atRoot(expectedRoot, batch, work) {
       return transaction(() => {
-        const checkpoint = snapshotCheckpoint();
+        const messages = orderedMessages();
+        const checkpoint = snapshotCheckpoint(messages);
         need(checkpoint.root === expectedRoot, "CHECKPOINT_MISMATCH");
-        return work(batch, checkpoint);
+        return work(batch, checkpoint, messages);
       });
     }
     function deliverBatchAt(items, expectedRoot) {
       return atRoot(digest(expectedRoot), snapshotBatch(items), recordBatch);
     }
+    function transferBatch(moves) {
+      const shards = new Set();
+      const tickets = moves.map(({ resource, ticket, destination }) => {
+        const shard = shardOf(resource);
+        need(!shards.has(shard), "DUPLICATE_SHARD");
+        shards.add(shard);
+        return handoff(resource, ticket, destination);
+      });
+      return Object.freeze({ claim_label: "[EXP]", tickets: Object.freeze(tickets),
+        checkpoint: snapshotCheckpoint() });
+    }
     function moveBatchAt(items, expectedRoot) {
-      return atRoot(digest(expectedRoot), snapshotMoves(items), moves => {
-        const shards = new Set();
-        const tickets = moves.map(({ resource, ticket, destination }) => {
-          const shard = shardOf(resource);
-          need(!shards.has(shard), "DUPLICATE_SHARD");
-          shards.add(shard);
-          return handoff(resource, ticket, destination);
-        });
-        return Object.freeze({ claim_label: "[EXP]", tickets: Object.freeze(tickets),
-          checkpoint: snapshotCheckpoint() });
+      return atRoot(digest(expectedRoot), snapshotMoves(items), transferBatch);
+    }
+    function moveReviewedBatchAt(items, events, expectedRoot) {
+      // A full read-only manifest can exceed the write batch limit. Copy all
+      // caller data before locking. No manifest entries are ever inserted.
+      const manifest = snapshotList(events, event => JSON.stringify(batchFields(event, fields).map(digest)), limit);
+      return atRoot(digest(expectedRoot), snapshotMoves(items), (moves, checkpoint, messages) => {
+        checkManifest(moves, manifest, messages);
+        return transferBatch(moves);
       });
     }
     // Inspect committed rows without attempting delivery. The caller retains
@@ -235,7 +265,7 @@ function connect(path, capacity, expectedRoot) {
     }
     if (expectedRoot !== undefined) need(checkpoint().root === digest(expectedRoot), "CHECKPOINT_MISMATCH");
     return Object.freeze({ route, move, deliver, deliverBatch, deliverBatchAt, moveBatchAt,
-      observeBatch, checkpoint, close: () => db.close() });
+      moveReviewedBatchAt, observeBatch, checkpoint, close: () => db.close() });
   } catch (error) {
     db.close();
     throw error;
