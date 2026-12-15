@@ -276,6 +276,59 @@ export function reconcileFencedHandoffAt(path, plan, expectedPlanRoot) {
   return readHandoff(path, checkedPlan(plan, expectedPlanRoot));
 }
 
+// [EXP] Retain the exact plans and ordered stop transitions outside the
+// inbox. A handoff pin already commits to both checkpoints and its inventory.
+function snapshotPath(steps) {
+  let last;
+  const seen = new Set();
+  const records = snapshotList(steps, item => {
+    need(item && typeof item === "object", "INVALID_STEP");
+    const kind = Object.getOwnPropertyDescriptor(item, "kind")?.value;
+    let record;
+    if (kind === "HANDOFF") {
+      const [tag, value, planRoot] = batchFields(item, ["kind", "plan", "planRoot"]);
+      need(tag === kind, "INVALID_STEP");
+      record = { kind, plan: checkedPlan(value, planRoot), planRoot };
+    } else {
+      const [tag, resource, stop, beforeRoot, afterRoot] =
+        batchFields(item, ["kind", "resource", "stop", "beforeRoot", "afterRoot"]);
+      need(tag === "RETIRE" && tag === kind, "INVALID_STEP");
+      record = { kind, resource: controlDigest(resource), stop: controlDigest(stop),
+        beforeRoot: controlDigest(beforeRoot), afterRoot: controlDigest(afterRoot) };
+    }
+    const { beforeRoot, afterRoot } = record.plan ?? record;
+    if (last === undefined) seen.add(beforeRoot);
+    else need(last === beforeRoot, "DISCONNECTED_PATH");
+    need(!seen.has(afterRoot), "REPEATED_CHECKPOINT");
+    seen.add(afterRoot);
+    last = afterRoot;
+    return record;
+  });
+  const commitments = records.map(step => step.kind === "HANDOFF"
+    ? { kind: step.kind, planRoot: step.planRoot } : step);
+  return { records, last, root: domainHash(DOMAIN + ":fenced-path", commitments) };
+}
+
+export function fencedPathRoot(steps) {
+  return snapshotPath(steps).root;
+}
+
+// No predecessor fallback. The host must authenticate the latest complete
+// checkpoint and the ordered path independently of the copy under review.
+export function reconcileFencedPathAt(path, steps, expectedPathRoot, latestRoot) {
+  need(arguments.length === 4, "INVALID_PATH");
+  const history = snapshotPath(steps);
+  need(history.root === controlDigest(expectedPathRoot), "PATH_ROOT_MISMATCH");
+  need(history.last === controlDigest(latestRoot), "CHECKPOINT_MISMATCH");
+  need(lstatSync(path).isFile(), "MISSING_INBOX");
+  const inbox = connect(path, undefined, undefined, { readOnly: true });
+  try {
+    return inbox.reconcilePath(history);
+  } finally {
+    inbox.close();
+  }
+}
+
 function connect(path, capacity, expectedRoot, { readOnly = false, roster } = {}) {
   const db = new DatabaseSync(path, { readOnly });
   let fenced = false;
@@ -492,7 +545,10 @@ function connect(path, capacity, expectedRoot, { readOnly = false, roster } = {}
     // An identical final state does not identify the process that wrote it.
     function reviewTransition(plan, allowAfter) {
       need(fenced, "FENCED_INBOX_REQUIRED");
-      const messages = orderedMessages(), fences = cells(), routes = orderedRoutes();
+      return checkTransition(plan, allowAfter, orderedMessages(), cells(), orderedRoutes()).result;
+    }
+
+    function checkTransition(plan, allowAfter, messages, fences, routes) {
       const checkpoint = snapshotCheckpoint(messages, fences, routes);
       const applied = allowAfter && checkpoint.root === plan.afterRoot;
       need(applied || checkpoint.root === plan.beforeRoot, "CHECKPOINT_MISMATCH");
@@ -521,12 +577,46 @@ function connect(path, capacity, expectedRoot, { readOnly = false, roster } = {}
       const otherRoot = snapshotCheckpoint(messages, fences, opposite).root;
       if (plan.afterRoot === undefined) {
         need(otherRoot !== plan.beforeRoot, "NO_STATE_CHANGE");
-        return Object.freeze({ ...observationFlags, beforeRoot: plan.beforeRoot, afterRoot: otherRoot,
+        const result = Object.freeze({ ...observationFlags, beforeRoot: plan.beforeRoot, afterRoot: otherRoot,
           planRoot: handoffDigest({ ...plan, afterRoot: otherRoot }) });
+        return { result, opposite };
       }
       need(otherRoot === (applied ? plan.beforeRoot : plan.afterRoot), "CHECKPOINT_MISMATCH");
-      return Object.freeze({ ...observationFlags, observation: applied ? "MATCH" : "UNKNOWN",
+      const result = Object.freeze({ ...observationFlags, observation: applied ? "MATCH" : "UNKNOWN",
         checkpoint, planRoot: handoffDigest(plan) });
+      return { result, opposite };
+    }
+
+    // Fold a retained path backwards in memory under one read transaction.
+    // No table, route or stop is restored. Every checkpoint covers all shards.
+    function reconcilePath({ records, last, root }) {
+      need(fenced, "FENCED_INBOX_REQUIRED");
+      return transaction(() => {
+        const messages = orderedMessages();
+        let fences = cells(), routes = orderedRoutes();
+        const checkpoint = snapshotCheckpoint(messages, fences, routes);
+        need(checkpoint.root === last, "CHECKPOINT_MISMATCH");
+        let handoffs = 0, retirements = 0;
+        for (let i = records.length - 1; i >= 0; --i) {
+          const step = records[i];
+          if (step.kind === "HANDOFF") {
+            const { result, opposite } = checkTransition(step.plan, true, messages, fences, routes);
+            need(result.observation === "MATCH", "CHECKPOINT_MISMATCH");
+            routes = opposite;
+            handoffs++;
+          } else {
+            // The after root is fixed by the latest checkpoint or the next
+            // transition's verified predecessor. A replay is not a transition.
+            const index = fences.findIndex(cell => cell.resource === step.resource);
+            need(index >= 0 && fences[index].stop === step.stop, "STOP_MISMATCH");
+            fences[index] = { resource: step.resource, stop: EMPTY };
+            need(snapshotCheckpoint(messages, fences, routes).root === step.beforeRoot, "CHECKPOINT_MISMATCH");
+            retirements++;
+          }
+        }
+        return Object.freeze({ ...observationFlags, observation: "MATCH", checkpoint, pathRoot: root,
+          handoffs, retirements });
+      });
     }
 
     function moveFencedBatchAt(value, expectedPlanRoot) {
@@ -593,7 +683,7 @@ function connect(path, capacity, expectedRoot, { readOnly = false, roster } = {}
       return transaction(snapshotCheckpoint);
     }
     if (expectedRoot !== undefined) need(checkpoint().root === digest(expectedRoot), "CHECKPOINT_MISMATCH");
-    const control = readOnly ? { reconcileStop, reviewHandoff: plan => transaction(() => reviewTransition(plan, true)) }
+    const control = readOnly ? { reconcileStop, reconcilePath, reviewHandoff: plan => transaction(() => reviewTransition(plan, true)) }
       : fenced ? { retire, moveFencedBatchAt } : {};
     return Object.freeze({ ...control, route, move, deliver, deliverBatch, deliverBatchAt, moveBatchAt,
       moveReviewedBatchAt, observeBatch, reconcileBatchAt, checkpoint, close: () => db.close() });
