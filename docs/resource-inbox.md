@@ -360,3 +360,50 @@ It does not distribute notices, issue grants, replicate across physical
 nodes or enforce review on an older writer. The existing persistent
 insertion guard stays in force for those writers. Separate copies of the
 database or rollback of all external pins remain outside the model.
+
+### Checking an interleaved sequence of retirements and moves
+
+[EXP] `reconcileFencedPathAt(path, steps, expectedPathRoot, latestRoot)` is
+a read-only check against the exact latest checkpoint of a fenced inbox.
+Use it when the message set stays fixed and a later stop or handoff has
+already changed the checkpoint. Keep every reviewed transition and the
+latest full root independently of the file being recovered. Do not derive
+either pin from an unverified backup.
+
+[EXP] Supply one to 64 transitions in their retained order. No transition
+may reuse a checkpoint or leave a gap. A replayed stop changes no state
+and takes no step in this list.
+
+- `{ kind: "HANDOFF", plan, planRoot }` carries the complete reviewed plan
+  above and its digest, including the original ticket generations, all
+  messages and every enrolled cell on the selected shards. Keep idle cells.
+- `{ kind: "RETIRE", resource, stop, beforeRoot, afterRoot }` records the
+  first transition of one enrolled resource from open to its exact nonzero
+  stop digest. All four values are nonzero SHA-256 commitments.
+
+[D] `fencedPathRoot(steps)` validates the input structure, handoff digests
+and continuity. It hashes the ordered array with domain
+`lifepp:scale-lab:resource-inbox:v1:fenced-path`. Each handoff contributes
+`{kind, planRoot}` and each retirement contributes its entire record.
+Computing the digest alone cannot verify a transition or make the pin trusted.
+
+[EXP] The reader requires the pinned latest root to equal both the last
+successor and the current database root. In a single SQLite snapshot it
+works back to the first predecessor, checking every full root, route change,
+message inventory and affected control. Only temporary copies are changed.
+A match returns `[EXP]`, the final checkpoint, path root and counts. Execution,
+retry and production authorization stay false. On disagreement or a missing
+pin, quarantine the result. Do not repeat a move, roll back a stop, replace
+a pin or resume delivery from an older copy.
+
+[A] Different orders can produce identical terminal rows. MATCH establishes
+that the retained path is consistent with that snapshot. It cannot identify
+the actual order without independently recorded transitions, identify the
+writer, certify freshness, or show which operator saw a reply. An older file
+together with all its older pins can still agree. Cross-host replication,
+live permission checks, intervening message insertions and external effects
+are outside the experiment. Existing single-transition checks retain their
+original semantics.
+
+[EXP] Run `node --test test/fenced-path*.test.mjs` for path reconstruction
+and process recovery. Run `npm run verify` for the full lab gate.
