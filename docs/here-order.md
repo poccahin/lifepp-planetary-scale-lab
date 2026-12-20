@@ -44,3 +44,28 @@ credentials. The digest store is not a policy service. A caller with direct
 database access is outside this experiment. No network, dispatch, settlement,
 billing, independent witness, exposure of identity data or production grant
 is involved. All execution, retry and production flags stay false.
+
+## [EXP] One order through two changes of writer
+
+Run `node --test test/here-order-handoff.test.mjs`. Given the independently
+retained manifest and original receipt, `order.describeDisposition(channel,
+receipt)` reconstructs three expected rows in order (survey, load, one
+disposition). It performs no database read or write. It cannot confirm any
+observation. Include every additional row and control on the selected shard
+in the handoff review, including any second disposition or dock receipt.
+An incomplete inventory must fail, even if the three rows match.
+
+One local inbox starts with the first parcel UNKNOWN and the other unused.
+Separate processes commit A → B, retire the order at B and transfer it back
+to A, withholding each reply. Read-only reconciliation checks the retained
+plans and the ordered path. Generation one stays stale on return. The
+unresolved disposition still conflicts with all other channels. The empty
+sibling remains absent and cannot receive a new disposition after retirement.
+A disposable pre-retirement copy accepts that same sibling once as a
+positive control. It never supplies the authoritative path or checkpoint.
+An earlier copy fails under the newer checkpoint.
+
+This is synthetic evidence on one host. The test harness keeps the pins,
+controls all writers and closes them before copying the database. It does
+not establish independent custody, cross-site fencing, a real revocation,
+a physical outcome, financial settlement or production permission.
