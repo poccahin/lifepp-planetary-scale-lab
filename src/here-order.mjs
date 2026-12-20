@@ -66,6 +66,15 @@ export function pinHereOrder(manifest) {
   }
   return Object.freeze({
     claim_label: "[EXP]", resource,
+    // Rebuild an expected prefix from host-retained inputs, never from the
+    // recovering database. It names one disposition, not the whole shard.
+    describeDisposition(channel, receipt) {
+      return Object.freeze({
+        claim_label: "[EXP]", resource,
+        messages: Object.freeze([survey, load, outcome(channel, receipt)]),
+        executionAuthorized: false, productionAuthorized: false, retryAuthorized: false
+      });
+    },
     survey: (db, ticket, checkpoint) => append(db, ticket, checkpoint, [], survey),
     load: (db, ticket, checkpoint) => append(db, ticket, checkpoint, [survey], load),
     record: (db, ticket, checkpoint, channel, receipt) =>
